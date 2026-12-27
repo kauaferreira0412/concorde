@@ -627,6 +627,21 @@ export default function VoiceScreen({ route, navigation, user }) {
     <Screen>
       <TopBar title={title} subtitle={`Canal de voz · ${voice.participants.length} na call`} onBack={() => navigation.goBack()} />
       <ScrollView contentContainerStyle={{ padding: 14, gap: 14, paddingBottom: 30 }}>
+        {voice.screenSharing ? (
+          <Sticker radius={20} shadow={4}>
+            <View style={{ padding: 12, flexDirection: "row", alignItems: "center", gap: 12 }}>
+              <Icon name="screen" size={26} color={t.danger} />
+              <View style={{ flex: 1 }}>
+                <Txt weight={900}>Você está transmitindo a tela</Txt>
+                <Txt weight={700} size={12} color={t.textMuted}>
+                  Quem está na call pode assistir. Pode sair do app que continua.
+                </Txt>
+              </View>
+              <Btn small icon="stop" label="Parar" variant="danger" onPress={voice.toggleScreenShare} />
+            </View>
+          </Sticker>
+        ) : null}
+
         {voice.streams.length > 0 ? (
           <Sticker radius={20} shadow={4}>
             <View style={{ padding: 12, gap: 10 }}>
@@ -728,6 +743,15 @@ export default function VoiceScreen({ route, navigation, user }) {
             size={52}
             label={voice.facing === "user" ? "Usar câmera traseira" : "Usar câmera frontal"}
             onPress={voice.switchCamera}
+          />
+        ) : null}
+        {Platform.OS === "android" ? (
+          <IconBtn
+            icon="screen"
+            tone={voice.screenSharing ? "mint" : "surface2"}
+            size={52}
+            label={voice.screenSharing ? "Parar de transmitir a tela" : "Transmitir a tela"}
+            onPress={voice.toggleScreenShare}
           />
         ) : null}
         <IconBtn

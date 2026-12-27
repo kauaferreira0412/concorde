@@ -39,6 +39,13 @@ class ConcordeSfxModule : Module() {
   override fun definition() = ModuleDefinition {
     Name("ConcordeSfx")
 
+    Events("onLeaveCall")
+
+    OnCreate {
+      // botão "Sair da call" da notificação avisa o app
+      CallForegroundService.leaveListener = { sendEvent("onLeaveCall", mapOf<String, Any>()) }
+    }
+
     Function("play") { uri: String ->
       val p = pool()
       val existing = soundIds[uri]
@@ -61,6 +68,7 @@ class ConcordeSfxModule : Module() {
     }
 
     OnDestroy {
+      CallForegroundService.leaveListener = null
       soundPool?.release()
       soundPool = null
       soundIds.clear()

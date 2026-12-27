@@ -6,7 +6,8 @@ import { DisconnectReason, Room, RoomEvent, Track } from "livekit-client";
 import api, { getToken } from "../api";
 import { createChatClient } from "../socket";
 import { playSound } from "./sounds";
-import { startCallService, stopCallService } from "../../modules/concorde-sfx";
+import { activateKeepAwakeAsync, deactivateKeepAwake } from "expo-keep-awake";
+import { addLeaveCallListener, startCallService, stopCallService } from "../../modules/concorde-sfx";
 
 const VoiceContext = createContext(null);
 const VOLUMES_KEY = "concorde:participant-volumes";
@@ -42,6 +43,7 @@ export function VoiceProvider({ user, children }) {
   const [micEnabled, setMicEnabledState] = useState(false);
   const [deafened, setDeafenedState] = useState(false);
   const [cameraOn, setCameraOn] = useState(false);
+  const [screenSharing, setScreenSharing] = useState(false);
   const [facing, setFacing] = useState("user");
   const [volumes, setVolumesState] = useState({});
   const [permissions, setPermissions] = useState([]);
@@ -110,8 +112,11 @@ export function VoiceProvider({ user, children }) {
     if (!room) {
       setParticipants([]);
       setStreams([]);
+      setScreenSharing(false);
       return;
     }
+    // parou pela notificação do sistema também conta
+    setScreenSharing(!!room.localParticipant.getTrackPublication(Track.Source.ScreenShare));
     const all = [room.localParticipant, ...room.remoteParticipants.values()].filter((p) => !isSoundboardBot(p.identity));
     setParticipants(
       all.map((p) => {
@@ -244,6 +249,7 @@ export function VoiceProvider({ user, children }) {
     setMicEnabledState(false);
     setDeafenedState(false);
     setCameraOn(false);
+    setScreenSharing(false);
     if (room) {
       room.removeAllListeners();
       await room.disconnect().catch(() => {});
@@ -298,6 +304,27 @@ export function VoiceProvider({ user, children }) {
       setCameraOn(next);
     } catch (err) {
       Alert.alert("Câmera", "Não deu pra ligar a câmera (permissão negada?): " + (err?.message || err));
+    }
+    refresh();
+  }
+
+  /** Android: transmite a tela do celular pra call (o sistema pergunta antes de começar). */
+  async function toggleScreenShare() {
+    const room = roomRef.current;
+    if (!room) return;
+    const next = !room.localParticipant.getTrackPublication(Track.Source.ScreenShare);
+    try {
+      await room.localParticipant.setScreenShareEnabled(
+        next,
+        next ? { audio: false, resolution: { width: 1280, height: 720, frameRate: 30 } } : undefined,
+        next ? { videoEncoding: { maxBitrate: 2_500_000, maxFramerate: 30 } } : undefined
+      );
+      if (next) playSound("liveStart");
+      else playSound("liveStop");
+    } catch (err) {
+      const msg = String(err?.message || err || "");
+      // cancelou na pergunta do sistema: não é erro
+      if (!/denied|cancel|permission/i.test(msg)) Alert.alert("Transmitir tela", "Não deu pra transmitir a tela: " + msg);
     }
     refresh();
   }
@@ -538,6 +565,19 @@ export function VoiceProvider({ user, children }) {
     [leave, refresh, wants, applySubscriptions]
   );
 
+  // "Sair da call" na notificação do Android
+  useEffect(() => addLeaveCallListener(() => leave()), [leave]);
+
+  // vendo ou fazendo live: a tela não apaga sozinha
+  const watchingLive = streams.some((s) => s.watching) || screenSharing;
+  useEffect(() => {
+    if (!watchingLive) return undefined;
+    activateKeepAwakeAsync("concorde-live").catch(() => {});
+    return () => {
+      deactivateKeepAwake("concorde-live").catch?.(() => {});
+    };
+  }, [watchingLive]);
+
   // saiu da conta: sai da call
   useEffect(() => {
     if (!user && roomRef.current) leave({ silent: true });
@@ -562,6 +602,8 @@ export function VoiceProvider({ user, children }) {
     micEnabled,
     deafened,
     cameraOn,
+    screenSharing,
+    toggleScreenShare,
     facing,
     localCamera,
     volumes,

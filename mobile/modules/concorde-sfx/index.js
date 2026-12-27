@@ -60,6 +60,17 @@ export function startCallService(title, text) {
   }
 }
 
+/** Android: toque em "Sair da call" na notificação. Devolve a função pra parar de ouvir. */
+export function addLeaveCallListener(callback) {
+  if (!Native?.addListener) return () => {};
+  try {
+    const sub = Native.addListener("onLeaveCall", () => callback());
+    return () => sub?.remove?.();
+  } catch {
+    return () => {};
+  }
+}
+
 export function stopCallService() {
   if (!Native?.stopCallService) return;
   try {

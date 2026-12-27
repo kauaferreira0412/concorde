@@ -10,18 +10,31 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 
 /**
  * Serviço em primeiro plano enquanto você está numa call: sem ele o Android corta o microfone
  * e a conexão quando o app vai pro segundo plano (e a call cai). Mostra a notificação "Em call".
  */
 class CallForegroundService : Service() {
+  private var wakeLock: PowerManager.WakeLock? = null
+  private var wifiLock: WifiManager.WifiLock? = null
 
   override fun onBind(intent: Intent?): IBinder? = null
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    if (intent?.action == ACTION_LEAVE) {
+      // o app sai da call (e para o serviço); se o app já não estiver rodando, só encerra
+      val listener = leaveListener
+      if (listener != null) listener() else {
+        stopForegroundCompat()
+        stopSelf()
+      }
+      return START_NOT_STICKY
+    }
     val title = intent?.getStringExtra(EXTRA_TITLE) ?: "Em call no Concorde"
     val text = intent?.getStringExtra(EXTRA_TEXT) ?: "Toque pra voltar pra call"
     val notification = buildNotification(title, text)
@@ -40,14 +53,56 @@ class CallForegroundService : Service() {
     } catch (e: Exception) {
       // o sistema recusou (ex.: app já em segundo plano): sem serviço, a call segue como antes
       stopSelf()
+      return START_NOT_STICKY
     }
+    acquireLocks()
     return START_NOT_STICKY
   }
 
-  /** Fechou o app pelos recentes: encerra junto. */
+  /**
+   * Tela apagada: sem isso o Android segura a CPU e o Wi-Fi e o áudio da call engasga ou cai.
+   * Fica preso só enquanto o serviço (a call) existir.
+   */
+  private fun acquireLocks() {
+    try {
+      if (wakeLock?.isHeld != true) {
+        val power = getSystemService(Context.POWER_SERVICE) as PowerManager
+        wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "concorde:call").apply {
+          setReferenceCounted(false)
+          acquire(6 * 60 * 60 * 1000L)
+        }
+      }
+      if (wifiLock?.isHeld != true) {
+        val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        @Suppress("DEPRECATION")
+        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        wifiLock = wifi.createWifiLock(mode, "concorde:call").apply {
+          setReferenceCounted(false)
+          acquire()
+        }
+      }
+    } catch (e: Exception) {
+      // sem trava: a call segue, só pode engasgar com a tela apagada
+    }
+  }
+
+  private fun releaseLocks() {
+    try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (e: Exception) {}
+    try { if (wifiLock?.isHeld == true) wifiLock?.release() } catch (e: Exception) {}
+    wakeLock = null
+    wifiLock = null
+  }
+
+  override fun onDestroy() {
+    releaseLocks()
+    super.onDestroy()
+  }
+
+  /**
+   * Fechou o app pelos recentes: a call continua (igual a um app de chamada); a notificação
+   * fica com o botão "Sair da call" pra encerrar.
+   */
   override fun onTaskRemoved(rootIntent: Intent?) {
-    stopForegroundCompat()
-    stopSelf()
     super.onTaskRemoved(rootIntent)
   }
 
@@ -85,12 +140,21 @@ class CallForegroundService : Service() {
       @Suppress("DEPRECATION")
       Notification.Builder(this)
     }
+    val leaveIntent = PendingIntent.getService(
+      this,
+      1,
+      Intent(this, CallForegroundService::class.java).setAction(ACTION_LEAVE),
+      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+    )
+    @Suppress("DEPRECATION")
+    val leaveAction = Notification.Action.Builder(0, "Sair da call", leaveIntent).build()
     return builder
       .setContentTitle(title)
       .setContentText(text)
       .setSmallIcon(applicationInfo.icon)
       .setOngoing(true)
       .setCategory(Notification.CATEGORY_CALL)
+      .addAction(leaveAction)
       .apply { if (pending != null) setContentIntent(pending) }
       .build()
   }
@@ -100,6 +164,11 @@ class CallForegroundService : Service() {
     private const val NOTIFICATION_ID = 4210
     private const val EXTRA_TITLE = "title"
     private const val EXTRA_TEXT = "text"
+    private const val ACTION_LEAVE = "expo.modules.concordesfx.LEAVE_CALL"
+
+    /** Ligado pelo módulo enquanto o app (JS) está vivo. */
+    @Volatile
+    var leaveListener: (() -> Unit)? = null
 
     fun start(context: Context, title: String, text: String) {
       val intent = Intent(context, CallForegroundService::class.java)
