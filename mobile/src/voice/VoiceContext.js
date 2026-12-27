@@ -1,11 +1,13 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { Alert } from "react-native";
+import { Alert, PermissionsAndroid, Platform } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { AudioSession } from "@livekit/react-native";
 import { DisconnectReason, Room, RoomEvent, Track } from "livekit-client";
 import api, { getToken } from "../api";
 import { createChatClient } from "../socket";
 import { playSound } from "./sounds";
+import { activateKeepAwakeAsync, deactivateKeepAwake } from "expo-keep-awake";
+import { addLeaveCallListener, startCallService, stopCallService } from "../../modules/concorde-sfx";
 
 const VoiceContext = createContext(null);
 const VOLUMES_KEY = "concorde:participant-volumes";
@@ -41,6 +43,7 @@ export function VoiceProvider({ user, children }) {
   const [micEnabled, setMicEnabledState] = useState(false);
   const [deafened, setDeafenedState] = useState(false);
   const [cameraOn, setCameraOn] = useState(false);
+  const [screenSharing, setScreenSharing] = useState(false);
   const [facing, setFacing] = useState("user");
   const [volumes, setVolumesState] = useState({});
   const [permissions, setPermissions] = useState([]);
@@ -109,8 +112,11 @@ export function VoiceProvider({ user, children }) {
     if (!room) {
       setParticipants([]);
       setStreams([]);
+      setScreenSharing(false);
       return;
     }
+    // parou pela notificação do sistema também conta
+    setScreenSharing(!!room.localParticipant.getTrackPublication(Track.Source.ScreenShare));
     const all = [room.localParticipant, ...room.remoteParticipants.values()].filter((p) => !isSoundboardBot(p.identity));
     setParticipants(
       all.map((p) => {
@@ -243,11 +249,13 @@ export function VoiceProvider({ user, children }) {
     setMicEnabledState(false);
     setDeafenedState(false);
     setCameraOn(false);
+    setScreenSharing(false);
     if (room) {
       room.removeAllListeners();
       await room.disconnect().catch(() => {});
     }
     await AudioSession.stopAudioSession().catch(() => {});
+    stopCallService();
     if (wasIn && !silent) playSound("leave");
   }, []);
 
@@ -296,6 +304,27 @@ export function VoiceProvider({ user, children }) {
       setCameraOn(next);
     } catch (err) {
       Alert.alert("Câmera", "Não deu pra ligar a câmera (permissão negada?): " + (err?.message || err));
+    }
+    refresh();
+  }
+
+  /** Android: transmite a tela do celular pra call (o sistema pergunta antes de começar). */
+  async function toggleScreenShare() {
+    const room = roomRef.current;
+    if (!room) return;
+    const next = !room.localParticipant.getTrackPublication(Track.Source.ScreenShare);
+    try {
+      await room.localParticipant.setScreenShareEnabled(
+        next,
+        next ? { audio: false, resolution: { width: 1280, height: 720, frameRate: 30 } } : undefined,
+        next ? { videoEncoding: { maxBitrate: 2_500_000, maxFramerate: 30 } } : undefined
+      );
+      if (next) playSound("liveStart");
+      else playSound("liveStop");
+    } catch (err) {
+      const msg = String(err?.message || err || "");
+      // cancelou na pergunta do sistema: não é erro
+      if (!/denied|cancel|permission/i.test(msg)) Alert.alert("Transmitir tela", "Não deu pra transmitir a tela: " + msg);
     }
     refresh();
   }
@@ -410,6 +439,14 @@ export function VoiceProvider({ user, children }) {
         watchingRef.current = new Set();
         setChannel(target);
 
+        // Android: notificação "Em call" (serviço em primeiro plano) pra call não cair com o app minimizado
+        if (Platform.OS === "android") {
+          if (Platform.Version >= 33) {
+            PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS).catch(() => {});
+          }
+          startCallService(`Em call: ${target.name || "canal de voz"}`, target.serverName ? `${target.serverName} · toque pra voltar` : "Toque pra voltar pra call");
+        }
+
         if (target.serverId) {
           api
             .get(`/api/servers/${target.serverId}/me/permissions`)
@@ -505,6 +542,10 @@ export function VoiceProvider({ user, children }) {
           try {
             await room.localParticipant.setMicrophoneEnabled(true);
             setMic(true);
+            // na 1ª call a permissão do mic chega só agora: religa o serviço já com o tipo "microfone"
+            if (Platform.OS === "android" && seq === joinSeqRef.current) {
+              startCallService(`Em call: ${target.name || "canal de voz"}`, target.serverName ? `${target.serverName} · toque pra voltar` : "Toque pra voltar pra call");
+            }
           } catch (err) {
             setMic(false);
             Alert.alert("Microfone", "Conectado, mas sem acesso ao microfone: " + (err?.message || err));
@@ -523,6 +564,19 @@ export function VoiceProvider({ user, children }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [leave, refresh, wants, applySubscriptions]
   );
+
+  // "Sair da call" na notificação do Android
+  useEffect(() => addLeaveCallListener(() => leave()), [leave]);
+
+  // vendo ou fazendo live: a tela não apaga sozinha
+  const watchingLive = streams.some((s) => s.watching) || screenSharing;
+  useEffect(() => {
+    if (!watchingLive) return undefined;
+    activateKeepAwakeAsync("concorde-live").catch(() => {});
+    return () => {
+      deactivateKeepAwake("concorde-live").catch?.(() => {});
+    };
+  }, [watchingLive]);
 
   // saiu da conta: sai da call
   useEffect(() => {
@@ -548,6 +602,8 @@ export function VoiceProvider({ user, children }) {
     micEnabled,
     deafened,
     cameraOn,
+    screenSharing,
+    toggleScreenShare,
     facing,
     localCamera,
     volumes,

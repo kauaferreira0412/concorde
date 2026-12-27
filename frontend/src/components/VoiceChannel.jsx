@@ -13,6 +13,7 @@ import {
   HeadphonesIcon,
   HeadphonesOffIcon,
   MaximizeIcon,
+  MinimizeIcon,
   MicIcon,
   MicOffIcon,
   MusicNoteIcon,
@@ -433,9 +434,43 @@ function ScreenShareTile({
 }) {
   const videoRef = useRef(null);
   const containerRef = useRef(null);
-  const isFullscreen = useIsThisElementFullscreen(containerRef);
+  // a tela cheia pega o card inteiro (vídeo + barra), pra dar pra controlar a live sem sair dela
+  const cardRef = useRef(null);
+  const isFullscreen = useIsThisElementFullscreen(cardRef);
   const [overlayVisible, setOverlayVisible] = useState(false);
   const [watchersOpen, setWatchersOpen] = useState(false);
+  const watchersOpenRef = useRef(false);
+  watchersOpenRef.current = watchersOpen;
+
+  // Em tela cheia a barra some depois de um tempo parado e volta ao mexer o mouse.
+  const [controlsHidden, setControlsHidden] = useState(false);
+  const idleTimerRef = useRef(null);
+  useEffect(() => {
+    const card = cardRef.current;
+    if (!isFullscreen || !card) {
+      setControlsHidden(false);
+      return undefined;
+    }
+    function poke(e) {
+      setControlsHidden(false);
+      clearTimeout(idleTimerRef.current);
+      // mouse em cima da barra ou do volume: não esconde
+      if (e?.target?.closest?.(".stream-card-bar, .volume-popover")) return;
+      idleTimerRef.current = setTimeout(() => {
+        if (!watchersOpenRef.current) setControlsHidden(true);
+      }, 2500);
+    }
+    poke();
+    card.addEventListener("mousemove", poke);
+    card.addEventListener("mousedown", poke);
+    card.addEventListener("keydown", poke);
+    return () => {
+      clearTimeout(idleTimerRef.current);
+      card.removeEventListener("mousemove", poke);
+      card.removeEventListener("mousedown", poke);
+      card.removeEventListener("keydown", poke);
+    };
+  }, [isFullscreen, share.watching, share.isLocal]);
   const watchersRef = useRef(null);
   const fps = useTrackFps(share.track);
 
@@ -491,7 +526,12 @@ function ScreenShareTile({
   }, [watchersOpen]);
 
   function handleMaximize() {
-    const el = containerRef.current;
+    if (isFullscreen) {
+      const exit = document.exitFullscreen || document.webkitExitFullscreen;
+      exit?.call(document);
+      return;
+    }
+    const el = cardRef.current;
     const request = el?.requestFullscreen || el?.webkitRequestFullscreen;
     request?.call(el);
   }
@@ -537,11 +577,13 @@ function ScreenShareTile({
   }
 
   return (
-    <div className={"stream-card" + (theaterMode ? " theater" : "")}>
-      <div
-        ref={containerRef}
-        className={"stream-card-screen" + (isFullscreen ? " is-fullscreen" : "")}
-      >
+    <div
+      ref={cardRef}
+      className={
+        "stream-card" + (theaterMode ? " theater" : "") + (isFullscreen ? " is-fullscreen" : "") + (controlsHidden ? " controls-hidden" : "")
+      }
+    >
+      <div ref={containerRef} className="stream-card-screen">
         <video
           ref={videoRef}
           autoPlay
@@ -565,20 +607,8 @@ function ScreenShareTile({
             <span>Prévia pausada - você está fora do Concorde (os outros continuam vendo normalmente)</span>
           </div>
         )}
-        {isFullscreen && (
-          <>
-            <button
-              type="button"
-              className={"fullscreen-overlay-toggle" + (overlayVisible ? " active" : "")}
-              onClick={() => setOverlayVisible((v) => !v)}
-              title={overlayVisible ? "Esconder quem está na call" : "Mostrar quem está na call"}
-            >
-              <UsersIcon size={16} />
-            </button>
-            {overlayVisible && (
-              <FullscreenParticipantStrip participants={participants} cameraTracks={cameraTracks} speakingIds={speakingIds} />
-            )}
-          </>
+        {isFullscreen && overlayVisible && (
+          <FullscreenParticipantStrip participants={participants} cameraTracks={cameraTracks} speakingIds={speakingIds} />
         )}
       </div>
 
@@ -636,16 +666,32 @@ function ScreenShareTile({
               <PictureInPictureIcon size={16} />
             </button>
           )}
+          {isFullscreen ? (
+            <button
+              type="button"
+              className={"stream-btn" + (overlayVisible ? " active" : "")}
+              onClick={() => setOverlayVisible((v) => !v)}
+              title={overlayVisible ? "Esconder quem está na call" : "Mostrar quem está na call"}
+            >
+              <UsersIcon size={16} />
+            </button>
+          ) : (
+            <button
+              type="button"
+              className={"stream-btn" + (theaterMode ? " active" : "")}
+              onClick={onToggleTheater}
+              title={theaterMode ? "Voltar ao tamanho normal" : "Modo teatro (ocupa a largura toda)"}
+            >
+              <WidenIcon size={16} />
+            </button>
+          )}
           <button
             type="button"
-            className={"stream-btn" + (theaterMode ? " active" : "")}
-            onClick={onToggleTheater}
-            title={theaterMode ? "Voltar ao tamanho normal" : "Modo teatro (ocupa a largura toda)"}
+            className="stream-btn"
+            onClick={handleMaximize}
+            title={isFullscreen ? "Sair da tela cheia (Esc)" : "Tela cheia"}
           >
-            <WidenIcon size={16} />
-          </button>
-          <button type="button" className="stream-btn" onClick={handleMaximize} title="Tela cheia">
-            <MaximizeIcon size={16} />
+            {isFullscreen ? <MinimizeIcon size={16} /> : <MaximizeIcon size={16} />}
           </button>
           {share.isLocal ? (
             <button type="button" className="stream-btn stream-btn-label danger" onClick={onStopSharing} title="Parar de compartilhar sua tela">
@@ -953,7 +999,13 @@ export default function VoiceChannel({ channel, serverName, stompClient, stompCo
             <div className="mic-meter-bar-fill" style={{ width: `${micEnabled ? micLevel : 0}%` }} />
           </div>
           <span className="voice-mic-hint">
-            {micEnabled ? `${micLevel}% · fala perto do mic pra testar` : "microfone mutado"}
+            {micEnabled ? (
+              <>
+                <span className="voice-mic-pct">{micLevel}%</span> · fala perto do mic pra testar
+              </>
+            ) : (
+              "microfone mutado"
+            )}
           </span>
         </section>
 
@@ -1035,7 +1087,7 @@ export default function VoiceChannel({ channel, serverName, stompClient, stompCo
               label={`Volume do áudio da transmissão de ${volumeMenu.name} (padrão 100%, pode passar de 100%)`}
             />
           </div>,
-          document.body
+          document.fullscreenElement || document.body
         )}
     </div>
   );
